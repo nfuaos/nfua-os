@@ -6,10 +6,10 @@
 
 ### A fast, familiar X11 gaming desktop built from scratch in Rust. Low input latency, real uncomposited fullscreen, ~0.7 GB idle RAM, and 1-click updates.
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 7.0 Patch Notes](https://nfuaos.org/patches#beta-7.0)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 87 Apps](https://nfuaos.org/inside)** · **[Beta 7.1 Patch Notes](https://nfuaos.org/patches#beta-7.1)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
-[![Release](https://img.shields.io/badge/release-26.04%20Beta%207.0-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%207.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-7.0)
+[![Release](https://img.shields.io/badge/release-26.04%20Beta%207.1-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.1)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%207.1-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-7.1)
 [![Downloads](https://img.shields.io/github/downloads/nfuaos/nfua-os/total?label=downloads&style=flat-square&color=2ea043)](https://github.com/nfuaos/nfua-os/releases)
 [![Last Commit](https://img.shields.io/github/last-commit/nfuaos/nfua-os?style=flat-square&color=0ea5e9)](https://github.com/nfuaos/nfua-os/commits/main)
 [![Velocity](https://img.shields.io/badge/velocity-1%2C179%20commits%20%2F%207%20days-38bdf8?style=flat-square)](#engineering-velocity)
@@ -27,14 +27,34 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 7.0** (`v26.04-beta7.0`) is live with signed **Standard** and **NVIDIA** ISOs on [GitHub Releases](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0), `dl.nfuaos.org/beta7.0`, and 1-click GPG-signed OTA updates ([read the Patch Notes](https://nfuaos.org/patches#beta-7.0)):
-> - **6-VM cybersecurity hardening &amp; silent boot:** Verified across 6 air-gapped KVM/QEMU VMs (Secure Boot + `[integrity]` lockdown, LUKS2 + dual-boot survival, 1-core / 2 GB low-spec + Legacy BIOS, 100% disk-full chaos, hostile archives, and sudden power loss). Closed Polkit EFI mount guard, hardened VPN Kill Switch (`conntrack` + IPv6 DHCP scoping), hardened kernel sysctls, systemd sandboxing on all 7 root units, `ntfs-3g` SUID removal, socket-only `cups`, silent boot, LUKS2 `cryptsetup close` retry, and safe `OutTree` extraction.
-> - **Universal Drag-and-Drop (XDND v5):** Fixed Chromium, Chrome, and Google Drive file drops from both Desktop and Explorer (`XdndStatus` flow-control, `InputOnly`/XShape hit-testing, click-through drag ghost, and `MULTIPLE` + `INCR` support).
-> - **4K 144/160 Hz Live Wallpapers (`0.36%`–`2.20%` CPU):** Up to 50× lower CPU across all 11 procedural scenes, native-4K Milky Way dust lanes &amp; **Show orbit rings** toggle on Solar System, nanosecond `ppoll` drift-free pacing, and a 1-click **`Sync (<Hz>)`** button for high-refresh monitors.
-> - **Esports input defaults &amp; everyday polish:** Out-of-the-box `250 ms / 40 Hz` key repeat, middle-click primary paste off, opt-in zero-lag animations, full mouse caret/drag/word/triple-click editing across every everyday app &amp; installer field, **`Win+Space`** language overlay + new window hotkeys, Chrome-style middle-click autoscroll &amp; **`Fast Access`** in Explorer, zero-sudo monitor Hz switching, and `Alt+Shift+Z` default Overlay (freeing `Alt+Z` for VS Code).
-> - **35 full offline languages &amp; CCD0 esports isolation:** Built on Beta 6.0's 35 full offline languages, zero-tofu HarfBuzz RTL/Indic shaping, `nfua-sched` v7.3 CCD0 sanctuary, and on-disk reference docs at `/usr/share/doc/nfua-os/AGENTS.md` and `/etc/xdg/nfua/README.md`.
+> **NFUA OS 26.04 Beta 7.1** (`v26.04-beta7.1`) is live as a **1-click GPG-signed OTA update** on `dl.nfuaos.org/apt-rust` (`26.04~beta7.1+20261208.023357.g8f49446`) right on top of the verified **Beta 7.0 Standard &amp; NVIDIA ISOs** ([read the Beta 7.1 Patch Notes](https://nfuaos.org/patches#beta-7.1)):
+> - **NFUA Remote (New Built-In App):** Native X11 LAN remote desktop &amp; game streaming (Host + Client + GUI in `/usr/bin/nfua-remote`) with hardware NVENC (`AV1 / HEVC / H.264`), VAAPI &amp; CPU encoding, `0.34 ms` desktop H.264 decode, `4000 Hz` mouse coalescing, `0.0 ms` local cursor tracking with live remote cursor shapes, Raw Gaming Mouse lock (`Ctrl+Alt+G`), bidirectional clipboard sync, Unicode/Ukrainian typing, and zero-trust Ed25519 + X25519 + ChaCha20-Poly1305 AEAD + 6-digit PIN pairing.
+> - **Connect Phone via QR (iOS &amp; Android WebRTC PWA):** Scan the 90° QR code on the Host tab for a live 60 FPS hardware-decoded desktop stream right in mobile Safari/Chrome (installable as a fullscreen Home Screen PWA) with smooth Trackpad &amp; Direct Touch modes, pinch-to-zoom, sticky modifier keys, and native EN/УКР keyboard input.
+> - **Native System Properties → Remote Tab:** Manage NFUA Remote Host (`Start at login`, `Start/Stop Host`, `Open NFUA Remote`, `Private Firewall`) directly from System Properties.
+> - **Solar System 4-Position Display Selector &amp; `nfua-power` 0% Idle Fix:** Hide orbit rings, asteroid belt, or both (`Show all` | `Hide rings` | `Hide belt` | `Hide all`), cut `nfua-power` idle CPU from `3m 16s / 25 forks/s` → `0.3s / 0 forks/s` (`5.6 MB` RAM), plus 4K Hz mouse oscilloscope telemetry &amp; custom profiles, permanent NumLock + Numpad fixes, big-deck Card Games, and classic Minesweeper.
+> - **1-click upgrade on any existing install:** Open **Settings → Updates** or run `sudo apt update && sudo apt full-upgrade`.
 >
 > Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or stop by [Discord](https://nfuaos.org/discord).
+
+<table>
+  <tr>
+    <td width="34%" valign="top">
+      <img src="docs/assets/beta71-nfua-remote.webp" alt="NFUA Remote native X11 LAN desktop and game streaming app" width="100%">
+      <br>
+      <sub><strong>NFUA Remote (Built-In)</strong> — Native LAN desktop &amp; game streaming with NVENC/VAAPI, <code>0.34 ms</code> decode &amp; <code>4000 Hz</code> mouse coalescing.</sub>
+    </td>
+    <td width="34%" valign="top">
+      <img src="docs/assets/beta71-nfua-remote-qr.webp" alt="NFUA Remote Connect Phone QR dialog for 60 FPS mobile WebRTC PWA streaming" width="100%">
+      <br>
+      <sub><strong>Connect Phone (QR)</strong> — Scan to launch a 60 FPS WebRTC PWA in iOS Safari / Android Chrome with Trackpad &amp; Direct Touch modes.</sub>
+    </td>
+    <td width="32%" valign="top">
+      <img src="docs/assets/beta71-sysprop-remote.webp" alt="NFUA System Properties Remote tab controlling NFUA Remote Host and Private Firewall" width="100%">
+      <br>
+      <sub><strong>System Properties → Remote</strong> — Native Remote Host startup, status, and Private Firewall controls built right in.</sub>
+    </td>
+  </tr>
+</table>
 
 <a id="engineering-velocity"></a>
 
@@ -50,7 +70,7 @@ Public releases are mirrored as clean squashed snapshots, so GitHub's Pulse tab 
 
 ## Real-Hardware Benchmarks (Up to 10× Faster, 2.5×–44× Less RAM)
 
-The window manager, desktop shell, OS installer, and 86 built-in apps are native binaries rendered directly into MIT-SHM buffers over `x11rb` (`0.00` idle wakeups/s) and compiled into a single stripped **~45 MB** multi-call executable — no GNOME, KDE, Xfce, Qt, GTK, or Electron.
+The window manager, desktop shell, OS installer, and 87 built-in apps are native binaries rendered directly into MIT-SHM buffers over `x11rb` (`0.00` idle wakeups/s) and compiled into a single stripped **~45 MB** multi-call executable — no GNOME, KDE, Xfce, Qt, GTK, or Electron.
 
 <p align="center">
   <img src="docs/assets/beta20-ram-before-after.webp" alt="Real 4 GB laptop running 16 apps open simultaneously: Beta 1.3 Python 1.6 GB (44%) vs Beta 2.0 native shell 0.8 GB (22%)" width="100%">
@@ -127,9 +147,9 @@ The window manager, desktop shell, OS installer, and 86 built-in apps are native
 
 ---
 
-## Two Signed Sub-2 GiB ISO Editions (Beta 7.0)
+## Two Signed Sub-2 GiB ISO Editions (Beta 7.0 Base + 1-Click Beta 7.1 OTA)
 
-Both ISOs are hosted on **[GitHub Releases (`v26.04-beta7.0`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0)**, **`dl.nfuaos.org/beta7.0`**, and **[nfuaos.org](https://nfuaos.org/#download)**:
+Both ISOs are hosted on **[GitHub Releases (`v26.04-beta7.0`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0)**, **`dl.nfuaos.org/beta7.0`**, and **[nfuaos.org](https://nfuaos.org/#download)**. After installing, pull **Beta 7.1** (`NFUA Remote` + all updates) in 1 click via **Settings → Updates** or `sudo apt update && sudo apt full-upgrade` (`dl.nfuaos.org/apt-rust`):
 
 | Edition | Filename &amp; Mirrors | Size | SHA-256 | Best For |
 | :--- | :--- | :---: | :--- | :--- |
@@ -157,19 +177,19 @@ Tested a game, anti-cheat title, or GPU setup? Share it in [Issues](https://gith
 
 Checked December 2026. If anything below goes out of date, [open an issue](https://github.com/nfuaos/nfua-os/issues) and we'll update it.
 
-| | **NFUA OS (Beta 7.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
+| | **NFUA OS (Beta 7.1)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
 | **Display Stack** | Custom native stack on uncomposited **X11** (no Xfce/KDE/GNOME) | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
 | **Idle RAM (4 GB Laptop)** | **`0.69 GB`** (`0.8 GB` w/ 16 apps open) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
-| **Desktop &amp; Apps** | ~30s native installer, 86 built-in apps (111 languages), 4K 160 Hz live wallpapers, Classic &amp; Modern UI | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
+| **Desktop &amp; Apps** | ~30s native installer, 87 built-in apps (incl. NFUA Remote LAN + Phone QR streaming), 111 languages, 4K 160 Hz live wallpapers, Classic &amp; Modern UI | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
 | **Gaming &amp; Anti-Cheat** | 1-click Steam (`GE-Proton10-34`) &amp; Epic/Fortnite Beta (Secure Boot ready), Game Mode, `Alt+Shift+Z` HUD, `linux-gamecapture` | Custom kernels &amp; schedulers | Gamescope session, pre-tuned Steam | General purpose (manual setup) |
 | **Built-in Benchmark** | **NFUA-IDX v3.0** (6-channel ELO + web leaderboard) | None built-in | None built-in | None built-in |
 | **Best Fit** | Competitive PC gamers &amp; speed-focused desktop users | Arch tinkerers on rolling updates | Handhelds, HTPCs, immutable setups | General desktop beginners |
 
 ---
 
-## Architecture &amp; What's Inside (86 Built-In Apps)
+## Architecture &amp; What's Inside (87 Built-In Apps)
 
 The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs) (84 Rust crates, zero Xfce, zero Qt6/KF6, zero Electron, zero NFUA Python files on the ISO). The legacy Beta 1.3 Python/Qt codebase remains archived on tag [`v26.04-beta1.3`](https://github.com/nfuaos/nfua-os/tree/v26.04-beta1.3).
 
@@ -179,12 +199,12 @@ The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://
 | **Session Supervisor** | `nfua-sessiond` (`1.0 MB`) | Lightweight desktop session lifecycle &amp; crash-recovery supervisor |
 | **Root Privilege Daemon** | `nfua-helperd` (`2.6 MB`) | Polkit-gated root D-Bus helper (11/11 system subsystems) |
 | **OS Installer** | `nfua-setup` (`1.37 MB`) | Native 6-step HiDPI installer (Btrfs, Ext4, LUKS2, Secure Boot, ~30s install) |
-| **Desktop &amp; 86 Apps** | `/usr/lib/nfua-os/nfua-shell-bin` | Single LTO multi-call binary powering the entire desktop shell and built-in apps |
+| **Desktop &amp; 87 Apps** | `/usr/lib/nfua-os/nfua-shell-bin` + `/usr/bin/nfua-remote` | Single LTO multi-call binary powering the desktop shell and built-in apps, paired with native NFUA Remote LAN &amp; Phone QR streaming |
 | **Distro Packages** | `packages/` | `linux-gamecapture`, `nfua-scroll`, `nfua-iso` (reproducible dual-ISO builder with `87/87` QEMU CI checks), `nfua-live`, `nfua-release`, `nfua-keyring`, `nfua-os-desktop`, `nfua-os-nvidia` |
 
 **Included apps &amp; utilities:**
 - **Shell &amp; Workspace:** Taskbar, Start Menu, Desktop &amp; Live Wallpapers, Personalization Studio, File Explorer (tabs, dual pane `F3`, inline archive browsing, network shares), File Dialog, Copy Progress, Instant Search (`Win+S`), Alt+Tab, Action Center, Clipboard History (`Win+V`), Run Box, OSD, Lockscreen, Login Greeter, and fullscreen-proof `Ctrl+Alt+Del`.
-- **Everyday Apps:** App Installer, Welcome, PDF Viewer (`nfua-pdf`), Voice Recorder (`nfua-recorder`), Paint, Photo Viewer, Notepad, Calculator, Clock, Sticky Notes, Terminal, Snip (`Print`), and Studio.
+- **Everyday Apps:** **NFUA Remote** (LAN desktop/game streaming + iOS/Android QR WebRTC PWA), App Installer, Welcome, PDF Viewer (`nfua-pdf`), Voice Recorder (`nfua-recorder`), Paint, Photo Viewer, Notepad, Calculator, Clock, Sticky Notes, Terminal, Snip (`Print`), Studio, NFUA Card Games, and Classic Minesweeper.
 - **Gaming &amp; Performance:** Game Mode (`Win+G`), Game Library, Presets Wheel, `Alt+Shift+Z` Overlay, NFUA-IDX v3.0 Benchmark, and Keybinder.
 - **System &amp; Admin:** Task Manager, Resource Monitor, Settings, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Registry Editor (with undo history), Computer Management, System Info, Firewall, Folder Sharing, User Accounts, System Properties, Power (`nfua-power`), Sound, Network, Startup, Security, System Restore, Backup, Cleanup, Health Check, and Polkit Agent.
 
