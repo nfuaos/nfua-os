@@ -4,7 +4,7 @@
   <img src="docs/assets/hero-banner.png" alt="NFUA OS — Fast, Familiar X11 Gaming Linux Desktop" width="100%">
 </a>
 
-### A fast, familiar X11 gaming desktop built from scratch in Rust. Low input latency, real uncomposited fullscreen, ~0.7 GB idle RAM, and 1-click updates.
+### A fast, familiar X11 gaming desktop built from scratch in Rust. Low input latency, real uncomposited fullscreen, 0.4 GB in-use idle RAM (~0.6 GB `free -m`), and 1-click updates.
 
 **[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 87 Apps](https://nfuaos.org/inside)** · **[Beta 7.1 Patch Notes](https://nfuaos.org/patches#beta-7.1)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
@@ -80,7 +80,7 @@ The window manager, desktop shell, OS installer, and 87 built-in apps are native
 
 | Machine | Metric | Beta 1.3 (Python/Qt) | Beta 2.0+ (Native Rust) | Improvement |
 | :--- | :--- | ---: | ---: | ---: |
-| **4 GB RAM Laptop (1366×768)** | Idle total OS RAM (`free -m`) | `1,703 MB` (`44.8%`) | **`691 MB` (`18.2%`)** | **−1,012 MB (`2.46×` less)** |
+| **4 GB RAM Laptop (1366×768)** | Idle OS RAM (in-use / `free -m`) | `1,703 MB` (`44.8%`) | **`416 MB` in-use · `~610 MB` `free -m`** | **−1,093 MB (`2.79×` less)** |
 | | Idle Shell Only (23 daemons) | — | **`79.5 MB` True PSS** (`0` Python) | **`desktop` 7.1 MB · `taskbar` 6.5 MB · `startmenu` 4.8 MB** |
 | | **16 Apps Open + Task Manager** | `1.6 / 3.7 GB` (`44%`) · Committed `4.1 GB` | **`0.8 / 3.7 GB` (`22%`)** · Committed `1.9 GB` | **`2×` less RAM, `0 B` swap** |
 | **16 GB Thin-and-Light Laptop** | Idle total OS RAM (`free -m`) | `2,922 MB` | **`1,408 MB`** | **−1,514 MB (`2.08×` less)** |
@@ -181,7 +181,7 @@ Checked December 2026. If anything below goes out of date, [open an issue](https
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
 | **Display Stack** | Custom native stack on uncomposited **X11** (no Xfce/KDE/GNOME) | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
-| **Idle RAM (4 GB Laptop)** | **`0.69 GB`** (`0.8 GB` w/ 16 apps open) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
+| **Idle RAM (4 GB Laptop)** | **`0.4 GB` in-use** (`~0.6 GB` `free -m`, `0.8 GB` w/ 16 apps) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
 | **Desktop &amp; Apps** | ~30s native installer, 87 built-in apps (incl. NFUA Remote LAN + Phone QR streaming), 111 languages, 4K 160 Hz live wallpapers, Classic &amp; Modern UI | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
 | **Gaming &amp; Anti-Cheat** | 1-click Steam (`GE-Proton10-34`) &amp; Epic/Fortnite Beta (Secure Boot ready), Game Mode, `Alt+Shift+Z` HUD, `linux-gamecapture` | Custom kernels &amp; schedulers | Gamescope session, pre-tuned Steam | General purpose (manual setup) |
 | **Built-in Benchmark** | **NFUA-IDX v3.0** (6-channel ELO + web leaderboard) | None built-in | None built-in | None built-in |
@@ -215,7 +215,7 @@ The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://
 | | Minimum | Recommended |
 | :--- | :--- | :--- |
 | **CPU** | 64-bit Intel or AMD (x86_64) | Modern 6+ core Intel Core or AMD Ryzen |
-| **RAM** | 4 GB *(idles at 0.69 GB, 0.8 GB w/ 16 apps)* | 16 GB+ |
+| **RAM** | 4 GB *(idles at 0.4 GB in-use / ~0.6 GB `free -m`, 0.8 GB w/ 16 apps)* | 16 GB+ |
 | **Storage** | 25 GB free disk space | 64 GB+ NVMe / SATA SSD |
 | **GPU** | OpenGL 3.3 / Vulkan-capable GPU | NVIDIA GTX 16 / RTX 20–50 (NVIDIA ISO) or AMD Radeon / Intel Arc (Standard ISO) |
 | **Firmware** | UEFI or Legacy BIOS | **UEFI + Secure Boot ON** *(supported out of the box on both editions — required for Fortnite EAC Linux v2)* |
