@@ -1,7 +1,7 @@
-NFUA OS 26.04 Beta 8.0 (26.04-beta8.0, amd64)
+NFUA OS 26.04 Beta 8.1 (26.04-beta8.1, amd64)
 =============================================
 
-Images: nfua-os-26.04-beta8.0-amd64.iso, nfua-os-nvidia-26.04-beta8.0-amd64.iso
+Images: nfua-os-26.04-beta8.1-amd64.iso, nfua-os-nvidia-26.04-beta8.1-amd64.iso
 
 Disclaimer:
   NFUA OS is an independent distribution based on Ubuntu 26.04 LTS and is
@@ -9,7 +9,7 @@ Disclaimer:
   a registered trademark of Canonical Ltd.
 
 Verification (Signing Key Primary Fingerprint: DEF017D6768B0C7F5D277037815B6BD88CD315D2):
-  curl -LO https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/26.04-beta8.0/NFUA-RELEASE-KEY.asc
+  curl -LO https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/26.04-beta8.1/NFUA-RELEASE-KEY.asc
   gpg --import NFUA-RELEASE-KEY.asc
   gpg --verify SHA256SUMS.asc SHA256SUMS
   sha256sum -c --ignore-missing SHA256SUMS
@@ -33,7 +33,7 @@ Third-party software, repositories, and licences:
   - Official APT channel: https://dl.nfuaos.org/apt-rust (Suite: resolute, Component: main).
 
 Source availability and licensing:
-  Corresponding source archives: https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/26.04-beta8.0/sources/
+  Corresponding source archives: https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/26.04-beta8.1/sources/
   See GPL-SOURCE-OFFER.txt for source bundle details and the written source
   offer for copyleft binaries. NFUA OS first-party code is released under
   The Unlicense and NFUA OS artwork under CC0 1.0, unless a package's
