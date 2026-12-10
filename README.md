@@ -6,15 +6,15 @@
 
 ### A fast, familiar X11 gaming desktop built from scratch in Rust. Low input latency, real uncomposited fullscreen, 0.4 GB in-use idle RAM (~0.6 GB `free -m`), and 1-click updates.
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 87 Apps](https://nfuaos.org/inside)** · **[Beta 8.1 Patch Notes](https://nfuaos.org/patches#beta-8.1)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 89 Apps](https://nfuaos.org/inside)** · **[Beta 9.0 Patch Notes](https://nfuaos.org/patches#beta-9.0)** · **[Latency Probe](https://nfuaos.org/probe)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
-[![Release](https://img.shields.io/badge/release-26.04%20Beta%208.1-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta8.1)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%208.1-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-8.1)
+[![Release](https://img.shields.io/badge/release-26.04%20Beta%209.0-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta9.0)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%209.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-9.0)
 [![Downloads](https://img.shields.io/github/downloads/nfuaos/nfua-os/total?label=downloads&style=flat-square&color=2ea043)](https://github.com/nfuaos/nfua-os/releases)
 [![Last Commit](https://img.shields.io/github/last-commit/nfuaos/nfua-os?style=flat-square&color=0ea5e9)](https://github.com/nfuaos/nfua-os/commits/main)
-[![Velocity](https://img.shields.io/badge/velocity-1%2C232%20commits%20%2F%209%20days-38bdf8?style=flat-square)](#engineering-velocity)
-[![Codebase](https://img.shields.io/badge/codebase-1.72M%20LOC%20%C2%B7%2087%20crates-f97316?style=flat-square)](#engineering-velocity)
-[![Tests](https://img.shields.io/badge/tests-5%2C140%20automated-10b981?style=flat-square)](#engineering-velocity)
+[![Velocity](https://img.shields.io/badge/velocity-1%2C549%20commits%20%2F%2010%20days-38bdf8?style=flat-square)](#engineering-velocity)
+[![Codebase](https://img.shields.io/badge/codebase-1.88M%20LOC%20%C2%B7%20101%20crates-f97316?style=flat-square)](#engineering-velocity)
+[![Tests](https://img.shields.io/badge/tests-6%2C932%20automated-10b981?style=flat-square)](#engineering-velocity)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat-square)](https://nfuaos.org/discord)
 
@@ -27,37 +27,53 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 8.1** (`v26.04-beta8.1`) is live with **371 MB smaller signed Standard &amp; NVIDIA ISOs** and a **1-click GPG-signed OTA update** on `dl.nfuaos.org/apt-rust` ([read the Beta 8.1 Patch Notes](https://nfuaos.org/patches#beta-8.1)):
-> - **Slimmer Dual-Kernel ISOs (−371 MB):** Standard dropped from `2.06 GB` to **`1.69 GB`** (`1.57 GiB`) and NVIDIA dropped from `2.41 GB` to **`2.04 GB`** (`1.90 GiB`) — both still ship the custom `7.3.8-nfua2` kernel plus automatic Secure Boot fallback to Canonical-signed `7.0.0-48-generic`. Pruned datacenter/ARM firmware, unused kernel headers, and legacy Qt6/GTK3/LightDM/UFW packages while keeping desktop/laptop GPU, Wi-Fi, Bluetooth, and audio firmware intact, with `zstd -19` live initrds.
-> - **Native Display Manager (`nfua-dm`) &amp; Direct `nftables` Firewall:** Replaced LightDM and Python `ufw` with our native display manager (`nfua-dm`) and direct kernel `nftables` firewall service — zero LightDM, zero UFW, zero Qt6, zero `xdg-desktop-portal-gtk` in the image.
-> - **Built-In XDG Portal &amp; Event-Driven Input Guard:** Added built-in XDG `Settings` and `OpenURI` portal support in `nfua-filedialog`, plus a single event-driven XInput2/XKB `nfua-input-guard` replacing 4 legacy shell watchers.
-> - **NFUA HUD v3 — New Minimalist Floating Style:** Added a transparent 0%-background outlined HUD preset with color-coded `GPU` / `CPU` / `VRAM` / `RAM` / `API` / `AVG` / `1%` / `0.1%` rows, right-aligned columns, and superscript units (`MHz`, `W`, `GiB`, `FPS`, `ms`).
-> - **Everyday Desktop Polish &amp; Installer Hardening:** Full continuous all-page PDF scrolling, instant permanent delete on SMB/CIFS/GVFS network shares, draggable Task Manager sidebar splitter, direct APT package links from System Properties, and private `0700` mount parents, whole-disk mount &amp; UEFI boot-path checks, `openat2` cleanup protection, and Btrfs nested subvolume recovery.
+> **NFUA OS 26.04 Beta 9.0** (`v26.04-beta9.0`) is live with **GPG-signed Standard (`1.69 GB`) &amp; NVIDIA (`2.04 GB`) ISOs**, **NFUA Latency Probe v1.1**, and a **1-click signed OTA update** on `dl.nfuaos.org/apt-rust` ([read the Beta 9.0 Patch Notes](https://nfuaos.org/patches#beta-9.0)):
+> - **NFUA Latency Probe v1.1 &amp; Live Global Scoreboard ([nfuaos.org/probe](https://nfuaos.org/probe)):** Cross-platform input-polling &amp; frame-pacing proof tool for Linux (X11/Wayland) and Windows (portable `616 KB` `.exe`) with `3-2-1 → 20 s` standardized benchmark, live Display Stack + OS Mouse Accel (`Flat 1:1`) verification, 1-click online validation, and Gold `S+` proof cards (`100.00%` stability, `1.7 µs` jitter σ, `0` missing reports, `19.0 µs` kernel→app on NFUA OS `7.3.8-nfua3`).
+> - **10,000 Hz+ Futureproof Display &amp; Input Pipeline + 2,000 FPS Live Wallpapers:** Uncomposited X11 scanout, drift-free VBlank pacing, and raw kernel `evdev` input ready for `8,000–10,000 Hz+` mice and next-gen ultra-high-Hz displays (`0` hitches > 10 ms across `91,552` measured frames; live wallpapers up to `2,000 FPS`, auto-pausing to `0.00%` CPU in-game).
+> - **NFUA HUD v4.1 &amp; Built-In Vulkan Capture (`nfua-capture-d`):** Smooth/Sharp 8-bit 4K HUD text toggle, 0-anchored flatline ECG frametime graph, 6th `Classic Multi` theme across all presets, and built-in `Alt+Z` GPU capture &amp; Instant Replay with custom `Clips` folder picker.
+> - **Custom Linux `7.3.8-nfua3` Kernel &amp; Hardened `nfua-sched`:** Universal Clang 21 ThinLTO kernel + prebuilt `nvidia-595-open` modules + automatic Secure Boot fallback (`7.0.0-48-generic`), verified at `ENQ_SKIP_EXITING = 0` and `REFILL_SLICE_DFL = 0` with Dual-CCD game isolation (`7/7` game threads on CCD0, `15/16` hogs on CCD1).
+> - **Ironclad Boot &amp; Hardware-Zoo Proof:** Zero-deadlock `nfua-dm` splash handoff (`~3.5 s` cold userspace boot, `0` ordering cycles, `0` failed units with Secure Boot OFF &amp; ON), verified from a **2005 x86-64-v1 CPU (`0` SIGILL)** and **2012 2 GB laptop (`462 MB` idle RAM)** to **4Kn NVMe Btrfs hard power-cut (`0` scrub errors)** and self-healing configs.
+> - **Desktop Polish:** Inline Task Manager `Free RAM` / `Trim Idle Apps...` header controls + awake-only GPU 0 30-minute history, fixed Mouse Settings badges, and accurate UEFI GRUB installer summaries.
 > - **1-click upgrade on any existing install:** Open **Settings → Updates** or run `sudo apt update && sudo apt full-upgrade`.
 >
 > Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or stop by [Discord](https://nfuaos.org/discord).
 
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/beta90-hud-style.webp" alt="NFUA HUD v4.1 Layout and Style showing Classic Multi theme, Smooth/Sharp 4K HUD text toggle, and live ECG frametime graph" width="100%">
+      <br>
+      <sub><strong>NFUA HUD v4.1 — Smooth/Sharp 4K Text, Classic Multi &amp; ECG Graph</strong> — Live 1:1 preview with 0-anchored flatline frametime graph and 6 color themes.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/beta90-hud-capture.webp" alt="NFUA HUD v4.1 Capture tab showing HEVC/H.264/AV1 Vulkan GPU recording, Instant Replay, and custom Clips folder picker" width="100%">
+      <br>
+      <sub><strong>Built-In Vulkan GPU Capture &amp; Instant Replay (`nfua-capture-d`)</strong> — Codec, FPS, bitrate, dual-track mic, and custom <code>Clips</code> folder picker.</sub>
+    </td>
+  </tr>
+</table>
+
 <p align="center">
-  <img src="docs/assets/beta81-hud-minimalist.webp" alt="NFUA HUD v3 Settings showing the new transparent Minimalist floating style with color-coded GPU, CPU, VRAM, RAM, API, AVG, 1%, and 0.1% rows" width="88%">
+  <img src="docs/assets/beta90-taskmgr-memory.webp" alt="NFUA Task Manager Performance Memory tab with inline Free RAM and Trim Idle Apps buttons, Paged/Non-paged pool counters, and live GPU 0 history" width="88%">
   <br>
-  <sub><strong>NFUA HUD v3 — New Minimalist Floating Style (`nfua-hud-settings`)</strong> — Transparent 0%-background outlined telemetry with color-coded <code>GPU</code> / <code>CPU</code> / <code>VRAM</code> / <code>RAM</code> / <code>API</code> / <code>AVG</code> / <code>1%</code> / <code>0.1%</code> rows, right-aligned columns, and superscript units.</sub>
+  <sub><strong>Task Manager Memory Polish (`nfua-taskmgr`)</strong> — Inline <code>Free RAM</code> &amp; <code>Trim Idle Apps...</code> controls, full pool visibility, and awake-only GPU 0 30-minute history.</sub>
 </p>
 
 <a id="engineering-velocity"></a>
 
-## Engineering Velocity — 1,232 Commits &amp; 1.72M LOC in 9 Days
+## Engineering Velocity — 1,549 Commits &amp; 1.88M LOC in 10 Days
 
 Public releases are mirrored as clean squashed snapshots, so GitHub's Pulse tab only counts one commit per Beta. Here is the live telemetry straight from the development workspace:
 
 <p align="center">
-  <img src="docs/assets/dev-velocity.svg" alt="NFUA OS Engineering Velocity: 1,232 commits in 9 days, 1.72M lines of code, 5,140 automated tests, 19 public releases" width="100%">
+  <img src="docs/assets/dev-velocity.svg" alt="NFUA OS Engineering Velocity: 1,549 commits in 10 days, 1.88M lines of code, 6,932 automated tests, 20 public releases" width="100%">
 </p>
 
 ---
 
 ## Real-Hardware Benchmarks (Up to 10× Faster, 2.5×–44× Less RAM)
 
-The window manager, desktop shell, OS installer, and 87 built-in apps are native binaries rendered directly into MIT-SHM buffers over `x11rb` (`0.00` idle wakeups/s) and compiled into a single stripped **~45 MB** multi-call executable — no GNOME, KDE, Xfce, Qt, GTK, or Electron.
+The window manager, desktop shell, OS installer, and 89 built-in apps are native binaries rendered directly into MIT-SHM buffers over `x11rb` (`0.00` idle wakeups/s) and compiled into a single stripped **~45 MB** multi-call executable — no GNOME, KDE, Xfce, Qt, GTK, or Electron.
 
 <p align="center">
   <img src="docs/assets/beta20-ram-before-after.webp" alt="Real 4 GB laptop running 16 apps open simultaneously: Beta 1.3 Python 1.6 GB (44%) vs Beta 2.0 native shell 0.8 GB (22%)" width="100%">
@@ -134,14 +150,14 @@ The window manager, desktop shell, OS installer, and 87 built-in apps are native
 
 ---
 
-## Two Signed ISO Editions (Beta 8.1 + 1-Click Signed OTA)
+## Two Signed ISO Editions (Beta 9.0 + 1-Click Signed OTA)
 
-Both ISOs are hosted on **`dl.nfuaos.org/beta8.1`** and **[nfuaos.org](https://nfuaos.org/#download)** with matching GPG signatures &amp; checksums on **[GitHub Releases (`v26.04-beta8.1`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta8.1)**. Existing installs upgrade in 1 click via **Settings → Updates** or `sudo apt update && sudo apt full-upgrade` (`dl.nfuaos.org/apt-rust`):
+Both ISOs are hosted on **`dl.nfuaos.org/beta9.0`** and **[nfuaos.org](https://nfuaos.org/#download)** with matching GPG signatures &amp; checksums on **[GitHub Releases (`v26.04-beta9.0`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta9.0)**. Existing installs upgrade in 1 click via **Settings → Updates** or `sudo apt update && sudo apt full-upgrade` (`dl.nfuaos.org/apt-rust`):
 
 | Edition | Filename &amp; Download | Size | SHA-256 | Best For |
 | :--- | :--- | :---: | :--- | :--- |
-| **NVIDIA Edition** | `nfua-os-nvidia-26.04-beta8.1-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta8.1/nfua-os-nvidia-26.04-beta8.1-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta8.1) | `2.04 GB (1.90 GiB)` | `b1e38ede42c9150558f053c4cacdea2775f26e01d6278546b51f8d7d45a58ed7` | NVIDIA GTX 16 / RTX 20–50 — `7.3.8-nfua2` kernel + prebuilt MOK-signed `nvidia-595-open` modules + Canonical-signed `7.0.0-48-generic` Secure Boot auto-fallback, `nfua-dm`, `nftables`, `nfua-sched`, and `NFUA HUD v3` |
-| **AMD &amp; Intel Edition** | `nfua-os-26.04-beta8.1-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta8.1/nfua-os-26.04-beta8.1-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta8.1) | `1.69 GB (1.57 GiB)` | `9c276a98c158ee0cc1721e922ea8e03242d4b49d1636e95d03eaed817c73c50b` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — `7.3.8-nfua2` + Secure Boot auto-fallback, open-source Mesa / Vulkan, `nfua-dm`, `nftables`, `nfua-sched`, and `NFUA HUD v3` |
+| **NVIDIA Edition** | `nfua-os-nvidia-26.04-beta9.0-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta9.0/nfua-os-nvidia-26.04-beta9.0-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta9.0) | `2.04 GB (1.90 GiB)` | `942044f086cecebbabfae8456127649c057c84dfd08bc10c78ed5e44c77ef6d5` | NVIDIA GTX 16 / RTX 20–50 — `7.3.8-nfua3` kernel + prebuilt MOK-signed `nvidia-595-open` modules + Canonical-signed `7.0.0-48-generic` Secure Boot auto-fallback, `nfua-dm`, `nftables`, `nfua-sched`, `NFUA HUD v4.1 & Capture`, and `Latency Probe v1.1` |
+| **AMD &amp; Intel Edition** | `nfua-os-26.04-beta9.0-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta9.0/nfua-os-26.04-beta9.0-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta9.0) | `1.69 GB (1.57 GiB)` | `34d0eb39afbe5760b4ec220eaa29f65b0092eec078d0fb3079918c51f0039744` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — `7.3.8-nfua3` + Secure Boot auto-fallback, open-source Mesa / Vulkan, `nfua-dm`, `nftables`, `nfua-sched`, `NFUA HUD v4.1 & Capture`, and `Latency Probe v1.1` |
 
 ---
 
@@ -164,21 +180,21 @@ Tested a game, anti-cheat title, or GPU setup? Share it in [Issues](https://gith
 
 Checked December 2026. If anything below goes out of date, [open an issue](https://github.com/nfuaos/nfua-os/issues) and we'll update it.
 
-| | **NFUA OS (Beta 8.1)** | **CachyOS** | **Bazzite** | **Linux Mint** |
+| | **NFUA OS (Beta 9.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
 | **Display Stack** | Custom native stack on uncomposited **X11** (no Xfce/KDE/GNOME) | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
-| **Idle RAM (4 GB Laptop)** | **`0.4 GB` in-use** (`~0.6 GB` `free -m`, `0.8 GB` w/ 16 apps) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
-| **Desktop &amp; Apps** | ~30s native installer, 87 built-in apps (incl. NFUA Remote LAN + Phone QR streaming), 111 languages, 4K 160 Hz live wallpapers, Classic &amp; Modern UI | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
-| **Gaming &amp; Anti-Cheat** | Custom `7.3.8-nfua2` kernel (Clang 21 ThinLTO + Secure Boot auto-fallback), `nfua-sched`, built-in `NFUA HUD v3`, 1-click Steam &amp; Epic/Fortnite Beta, `linux-gamecapture` | Custom kernels &amp; schedulers | Gamescope session, pre-tuned Steam | General purpose (manual setup) |
-| **Built-in Benchmark** | **NFUA-IDX v3.0** (6-channel ELO + web leaderboard) | None built-in | None built-in | None built-in |
+| **Idle RAM (4 GB Laptop)** | **`0.4 GB` in-use** (`~462 MB` on 2 GB VM, `0.8 GB` w/ 16 apps) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
+| **Desktop &amp; Apps** | ~30s native installer, 89 built-in apps (incl. Latency Probe v1.1, HUD v4.1 &amp; Capture, NFUA Remote), 111 languages, 2,000 FPS live wallpapers | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
+| **Gaming &amp; Anti-Cheat** | Custom `7.3.8-nfua3` kernel (Clang 21 ThinLTO + Secure Boot auto-fallback), `nfua-sched`, built-in `NFUA HUD v4.1 & Capture`, 10,000 Hz+ pipeline, 1-click Steam &amp; Epic/Fortnite Beta | Custom kernels &amp; schedulers | Gamescope session, pre-tuned Steam | General purpose (manual setup) |
+| **Built-in Benchmarks** | **NFUA-IDX v3.0** + **NFUA Latency Probe v1.1** ([nfuaos.org/probe](https://nfuaos.org/probe)) | None built-in | None built-in | None built-in |
 | **Best Fit** | Competitive PC gamers &amp; speed-focused desktop users | Arch tinkerers on rolling updates | Handhelds, HTPCs, immutable setups | General desktop beginners |
 
 ---
 
-## Architecture &amp; What's Inside (87 Built-In Apps)
+## Architecture &amp; What's Inside (89 Built-In Apps)
 
-The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs) (87 Rust crates, zero Xfce, zero LightDM, zero UFW, zero Qt6/GTK3, zero Electron, zero NFUA Python files on the ISO). The legacy Beta 1.3 Python/Qt codebase remains archived on tag [`v26.04-beta1.3`](https://github.com/nfuaos/nfua-os/tree/v26.04-beta1.3).
+The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs) (101 Rust crates, zero Xfce, zero LightDM, zero UFW, zero Qt6/GTK3, zero Electron, zero NFUA Python files on the ISO). The legacy Beta 1.3 Python/Qt codebase remains archived on tag [`v26.04-beta1.3`](https://github.com/nfuaos/nfua-os/tree/v26.04-beta1.3).
 
 | Component | Binary / Path | Role |
 | :--- | :--- | :--- |
@@ -187,7 +203,7 @@ The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://
 | **Session Supervisor** | `nfua-sessiond` (`1.0 MB`) | Lightweight desktop session lifecycle &amp; crash-recovery supervisor |
 | **Root Privilege Daemon** | `nfua-helperd` (`2.6 MB`) | Polkit-gated root D-Bus helper including direct kernel `nftables` firewall |
 | **OS Installer** | `nfua-setup` (`1.37 MB`) | Native 6-step HiDPI installer (Btrfs, Ext4, LUKS2, Secure Boot, ~30s install) |
-| **Desktop &amp; 87 Apps** | `/usr/lib/nfua-os/nfua-shell-bin` + `/usr/bin/nfua-remote` | Single LTO multi-call binary powering the desktop shell and built-in apps, paired with native NFUA Remote LAN &amp; Phone QR streaming |
+| **Desktop &amp; 89 Apps** | `/usr/lib/nfua-os/nfua-shell-bin` + `/usr/bin/nfua-remote` | Single LTO multi-call binary powering the desktop shell and built-in apps, paired with native NFUA Remote LAN &amp; Phone QR streaming |
 | **Distro Packages** | `packages/` | `linux-gamecapture`, `nfua-scroll`, `nfua-iso` (reproducible dual-ISO builder with `87/87` QEMU CI checks), `nfua-live`, `nfua-release`, `nfua-keyring`, `nfua-os-desktop`, `nfua-os-nvidia` |
 
 **Included apps &amp; utilities:**
@@ -214,12 +230,12 @@ The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://
 
 ### 1. Download &amp; Verify GPG + SHA-256
 
-Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release `v26.04-beta8.1`](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta8.1), or `https://dl.nfuaos.org/beta8.1/`:
+Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release `v26.04-beta9.0`](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta9.0), or `https://dl.nfuaos.org/beta9.0/`:
 
 ```bash
-curl -LO https://dl.nfuaos.org/beta8.1/NFUA-RELEASE-KEY.asc
-curl -LO https://dl.nfuaos.org/beta8.1/SHA256SUMS
-curl -LO https://dl.nfuaos.org/beta8.1/SHA256SUMS.asc
+curl -LO https://dl.nfuaos.org/beta9.0/NFUA-RELEASE-KEY.asc
+curl -LO https://dl.nfuaos.org/beta9.0/SHA256SUMS
+curl -LO https://dl.nfuaos.org/beta9.0/SHA256SUMS.asc
 gpg --import NFUA-RELEASE-KEY.asc
 # Expected offline primary key fingerprint:
 # DEF0 17D6 768B 0C7F 5D27 7037 815B 6BD8 8CD3 15D2
@@ -233,7 +249,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 - **Rufus** or **balenaEtcher** on another PC
 - **Linux CLI** (replace `/dev/sdX` with your USB device):
   ```bash
-  sudo dd if=nfua-os-nvidia-26.04-beta8.1-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  sudo dd if=nfua-os-nvidia-26.04-beta9.0-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
   ```
 
 Updates are always **manual** — NFUA OS never silently reboots or forces background upgrades while you play.
