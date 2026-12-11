@@ -1,10 +1,10 @@
 <div align="center">
 
 <a href="https://nfuaos.org">
-  <img src="docs/assets/hero-banner.png" alt="NFUA OS — Fast, Familiar X11 Gaming Linux Desktop" width="100%">
+  <img src="docs/assets/hero-banner.png" alt="NFUA OS — Fast, Familiar Gaming Linux Desktop" width="100%">
 </a>
 
-### A fast, familiar X11 gaming desktop built from scratch in Rust. Low input latency, real uncomposited fullscreen, 0.4 GB in-use idle RAM (~0.6 GB `free -m`), and 1-click updates.
+### A fast, familiar gaming desktop built from scratch in Rust. Low input latency, zero-compositor fullscreen with direct GPU scanout, 0.4 GB in-use idle RAM (~0.6 GB `free -m`), and 1-click updates.
 
 **[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 89 Apps](https://nfuaos.org/inside)** · **[Beta 9.0 Patch Notes](https://nfuaos.org/patches#beta-9.0)** · **[Latency Probe](https://nfuaos.org/probe)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
@@ -28,8 +28,8 @@
 
 > [!IMPORTANT]
 > **NFUA OS 26.04 Beta 9.0** (`v26.04-beta9.0`) is live with **GPG-signed Standard (`1.69 GB`) &amp; NVIDIA (`2.04 GB`) ISOs**, **NFUA Latency Probe v1.1**, and a **1-click signed OTA update** on `dl.nfuaos.org/apt-rust` ([read the Beta 9.0 Patch Notes](https://nfuaos.org/patches#beta-9.0)):
-> - **NFUA Latency Probe v1.1 &amp; Live Global Scoreboard ([nfuaos.org/probe](https://nfuaos.org/probe)):** Cross-platform input-polling &amp; frame-pacing proof tool for Linux (X11/Wayland) and Windows (portable `616 KB` `.exe`) with `3-2-1 → 20 s` standardized benchmark, live Display Stack + OS Mouse Accel (`Flat 1:1`) verification, 1-click online validation, and Gold `S+` proof cards (`100.00%` stability, `1.7 µs` jitter σ, `0` missing reports, `19.0 µs` kernel→app on NFUA OS `7.3.8-nfua3`).
-> - **10,000 Hz+ Futureproof Display &amp; Input Pipeline + 2,000 FPS Live Wallpapers:** Uncomposited X11 scanout, drift-free VBlank pacing, and raw kernel `evdev` input ready for `8,000–10,000 Hz+` mice and next-gen ultra-high-Hz displays (`0` hitches > 10 ms across `91,552` measured frames; live wallpapers up to `2,000 FPS`, auto-pausing to `0.00%` CPU in-game).
+> - **NFUA Latency Probe v1.1 &amp; Live Global Scoreboard ([nfuaos.org/probe](https://nfuaos.org/probe)):** Cross-platform input-polling &amp; frame-pacing proof tool for Linux and Windows (portable `616 KB` `.exe`) with `3-2-1 → 20 s` standardized benchmark, live Display Stack + OS Mouse Accel (`Flat 1:1`) verification, 1-click online validation, and Gold `S+` proof cards (`100.00%` stability, `1.7 µs` jitter σ, `0` missing reports, `19.0 µs` kernel→app on NFUA OS `7.3.8-nfua3`).
+> - **10,000 Hz+ Futureproof Display &amp; Input Pipeline + 2,000 FPS Live Wallpapers:** Zero-compositor direct GPU scanout, drift-free VBlank pacing, and raw kernel `evdev` input ready for `8,000–10,000 Hz+` mice and next-gen ultra-high-Hz displays (`0` hitches > 10 ms across `91,552` measured frames; live wallpapers up to `2,000 FPS`, auto-pausing to `0.00%` CPU in-game).
 > - **NFUA HUD v4.1 &amp; Built-In Vulkan Capture (`nfua-capture-d`):** Smooth/Sharp 8-bit 4K HUD text toggle, 0-anchored flatline ECG frametime graph, 6th `Classic Multi` theme across all presets, and built-in `Alt+Z` GPU capture &amp; Instant Replay with custom `Clips` folder picker.
 > - **Custom Linux `7.3.8-nfua3` Kernel &amp; Hardened `nfua-sched`:** Universal Clang 21 ThinLTO kernel + prebuilt `nvidia-595-open` modules + automatic Secure Boot fallback (`7.0.0-48-generic`), verified at `ENQ_SKIP_EXITING = 0` and `REFILL_SLICE_DFL = 0` with Dual-CCD game isolation (`7/7` game threads on CCD0, `15/16` hogs on CCD1).
 > - **Ironclad Boot &amp; Hardware-Zoo Proof:** Zero-deadlock `nfua-dm` splash handoff (`~3.5 s` cold userspace boot, `0` ordering cycles, `0` failed units with Secure Boot OFF &amp; ON), verified from a **2005 x86-64-v1 CPU (`0` SIGILL)** and **2012 2 GB laptop (`462 MB` idle RAM)** to **4Kn NVMe Btrfs hard power-cut (`0` scrub errors)** and self-healing configs.
@@ -73,7 +73,7 @@ Public releases are mirrored as clean squashed snapshots, so GitHub's Pulse tab 
 
 ## Real-Hardware Benchmarks (Up to 10× Faster, 2.5×–44× Less RAM)
 
-The window manager, desktop shell, OS installer, and 89 built-in apps are native binaries rendered directly into MIT-SHM buffers over `x11rb` (`0.00` idle wakeups/s) and compiled into a single stripped **~45 MB** multi-call executable — no GNOME, KDE, Xfce, Qt, GTK, or Electron.
+The window manager, desktop shell, OS installer, and 89 built-in apps are native binaries rendered directly into shared-memory buffers (`0.00` idle wakeups/s) and compiled into a single stripped **~45 MB** multi-call executable — no GNOME, KDE, Xfce, Qt, GTK, or Electron.
 
 <p align="center">
   <img src="docs/assets/beta20-ram-before-after.webp" alt="Real 4 GB laptop running 16 apps open simultaneously: Beta 1.3 Python 1.6 GB (44%) vs Beta 2.0 native shell 0.8 GB (22%)" width="100%">
@@ -128,9 +128,9 @@ The window manager, desktop shell, OS installer, and 89 built-in apps are native
       <sub><strong>NFUA-IDX v3.0 Benchmark</strong> — Offline 6-channel hardware benchmark with Flex Card export and an opt-in <a href="https://nfuaos.org/leaderboard">community leaderboard</a>.</sub>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/assets/shot-desktop-full.webp" alt="Full NFUA OS dark-mode X11 desktop running Steam and built-in tools" width="100%">
+      <img src="docs/assets/shot-desktop-full.webp" alt="Full NFUA OS dark-mode desktop running Steam and built-in tools" width="100%">
       <br>
-      <sub><strong>Full NFUA OS Desktop</strong> — Uncomposited X11 running Steam + Dota 2 alongside File Explorer, Task Manager, Device Manager, Start Menu, and Registry Editor.</sub>
+      <sub><strong>Full NFUA OS Desktop</strong> — Zero-compositor desktop running Steam + Dota 2 alongside File Explorer, Task Manager, Device Manager, Start Menu, and Registry Editor.</sub>
     </td>
   </tr>
 </table>
@@ -139,7 +139,7 @@ The window manager, desktop shell, OS installer, and 89 built-in apps are native
 
 ## Why NFUA OS?
 
-- **Real uncomposited fullscreen:** X11 ships with the compositor **off by default** (`F12` toggles anytime) so games page-flip straight to the GPU with minimal input latency, proper borderless stacking, and Direct Scanout support.
+- **Real zero-compositor fullscreen:** the desktop ships with the compositor **off by default** (`F12` toggles anytime) so games page-flip straight to the GPU with minimal input latency, proper borderless stacking, and Direct Scanout support.
 - **~30-second built-in installer:** A 1.37 MB native installer launches in ~50 ms and handles Btrfs (with atomic rollback), Ext4, LUKS2 + Argon2id, UEFI + Secure Boot + Legacy BIOS, and live HiDPI scaling — no Calamares or Qt6.
 - **4K 160 Hz Live Wallpapers (`0%` CPU in games):** Procedural Northern Lights, Midnight Rain, Sakura Night, Twilight Comets, Morphing Polyhedra, and `.mp4` loops with 8 color palettes, 360° hue shift, and automatic pause while gaming.
 - **Classic or Modern look + Community Themes:** Pick a sharp classic desktop or a rounded Titanium Neon look, browse [nfuaos.org/themes](https://nfuaos.org/themes), enable optional 160 Hz window physics, and get flat 1:1 raw mouse input out of the box.
@@ -183,7 +183,7 @@ Checked December 2026. If anything below goes out of date, [open an issue](https
 | | **NFUA OS (Beta 9.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
-| **Display Stack** | Custom native stack on uncomposited **X11** (no Xfce/KDE/GNOME) | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
+| **Display Stack** | Custom zero-compositor native display stack (no Xfce/KDE/GNOME) | KDE / GNOME | KDE / GNOME | Cinnamon / Xfce / MATE |
 | **Idle RAM (4 GB Laptop)** | **`0.4 GB` in-use** (`~462 MB` on 2 GB VM, `0.8 GB` w/ 16 apps) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
 | **Desktop &amp; Apps** | ~30s native installer, 89 built-in apps (incl. Latency Probe v1.1, HUD v4.1 &amp; Capture, NFUA Remote), 111 languages, 2,000 FPS live wallpapers | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
 | **Gaming &amp; Anti-Cheat** | Custom `7.3.8-nfua3` kernel (Clang 21 ThinLTO + Secure Boot auto-fallback), `nfua-sched`, built-in `NFUA HUD v4.1 & Capture`, 10,000 Hz+ pipeline, 1-click Steam &amp; Epic/Fortnite Beta | Custom kernels &amp; schedulers | Gamescope session, pre-tuned Steam | General purpose (manual setup) |
@@ -198,8 +198,8 @@ The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://
 
 | Component | Binary / Path | Role |
 | :--- | :--- | :--- |
-| **Window Manager** | `nfua-wm` (`1.9 MB`) | Native X11 window manager with uncomposited fullscreen, snapping, and optional 160 Hz window physics |
-| **Display Manager** | `nfua-dm` + `nfua-greeter` | Native X11 display manager and login greeter (replaces LightDM) |
+| **Window Manager** | `nfua-wm` (`1.9 MB`) | Native window manager with zero-compositor fullscreen and direct GPU scanout, snapping, and optional 160 Hz window physics |
+| **Display Manager** | `nfua-dm` + `nfua-greeter` | Native display manager and login greeter (replaces LightDM) |
 | **Session Supervisor** | `nfua-sessiond` (`1.0 MB`) | Lightweight desktop session lifecycle &amp; crash-recovery supervisor |
 | **Root Privilege Daemon** | `nfua-helperd` (`2.6 MB`) | Polkit-gated root D-Bus helper including direct kernel `nftables` firewall |
 | **OS Installer** | `nfua-setup` (`1.37 MB`) | Native 6-step HiDPI installer (Btrfs, Ext4, LUKS2, Secure Boot, ~30s install) |
